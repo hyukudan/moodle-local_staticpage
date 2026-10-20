@@ -56,6 +56,25 @@ if ($localstaticpageconfig->apacherewrite == true) {
 // Get requested page's slug/name.
 $pageslug = required_param('page', PARAM_ALPHANUMEXT);
 
+// Public canonical routes. Apache internally rewrites these paths to this
+// controller, while direct legacy requests must consolidate with a 301.
+$cleanurls = [
+    'preparar-oposiciones-online' => '/preparar-oposiciones-online/',
+    'academia-oposiciones-online' => '/academia-oposiciones-online/',
+    'como-preparar-oposiciones' => '/como-preparar-oposiciones/',
+    'contacto' => '/legal/contacto',
+    'faq' => '/legal/faq',
+    'terminos' => '/legal/terminos',
+    'privacidad' => '/legal/privacidad',
+    'cookies' => '/legal/cookies',
+];
+
+$requestpath = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+if (isset($cleanurls[$pageslug]) && $requestpath === '/local/staticpage/view.php') {
+    header('Location: ' . $CFG->wwwroot . $cleanurls[$pageslug], true, 301);
+    exit;
+}
+
 // Fetch context.
 $context = \context_system::instance();
 
@@ -213,9 +232,10 @@ if ($localstaticpageconfig->apacherewrite == true) {
 // Set page URL.
 $PAGE->set_url($pageurl);
 
-// Use frontpage layout for transparent navbar effect.
-// This gives us the same visual treatment as the landing page.
-$PAGE->set_pagelayout('frontpage');
+// Legal documents use the standard theme shell. Reusing frontpage injects the
+// retired homepage slider/about sections above their content.
+$islegal = in_array($pageslug, ['terminos', 'privacidad'], true);
+$PAGE->set_pagelayout($islegal ? 'base' : 'frontpage');
 
 // Marketing/landing pages render as a full-bleed, self-styled landing (their
 // content is a designed page, not an article). They drop the "article chrome"
@@ -223,11 +243,34 @@ $PAGE->set_pagelayout('frontpage');
 // and reference pages keep. Add a slug here to opt a page into the landing look.
 $marketingslugs = ['como-funciona'];
 $hidechrome = in_array($pageslug, $marketingslugs, true);
+// Legal documents provide their own title and editorial update date. Keep the
+// article and its index, without the duplicate theme heading or blog controls.
 
 // Add special body classes for static pages.
 $PAGE->add_body_class('local-staticpage');
 $PAGE->add_body_class('local-staticpage-' . $pageslug);
 $PAGE->add_body_class('staticpage-transparent-nav'); // Custom class for navbar styling.
+if ($islegal) {
+    $PAGE->add_body_class('staticpage-legal');
+    $CFG->additionalhtmlhead = ($CFG->additionalhtmlhead ?? '') . '<style>
+body.staticpage-legal #page-header{display:none}
+body.staticpage-legal #region-main>div{background:transparent!important;box-shadow:none!important;padding:0!important}
+body.staticpage-legal .staticpage-content-wrapper{padding:1rem 1.5rem 2rem}
+body.staticpage-legal .staticpage-breadcrumbs{max-width:900px;margin:0 auto;padding:.5rem 1.5rem}
+body.staticpage-legal .legal-index{margin:1.25rem 0;padding:1rem 1.25rem;background:#f5f8fd;border:1px solid #dbe6f3;border-radius:12px}
+body.staticpage-legal .legal-index summary{cursor:pointer;color:#1f3a5f;font-weight:600}
+body.staticpage-legal .legal-index summary:focus-visible{outline:2px solid #b64b08;outline-offset:4px}
+body.staticpage-legal .legal-index .toc-title{display:none}
+body.staticpage-legal .legal-index ul{margin:.75rem 0 0}
+body.staticpage-legal #page-content .legal-content h1{font-size:clamp(1.8rem,4vw,2.45rem);line-height:1.2}
+@media(max-width:600px){
+body.staticpage-legal .staticpage-content-wrapper{padding:1rem 0 2rem}
+body.staticpage-legal .staticpage-article{padding:1.25rem}
+body.staticpage-legal .staticpage-breadcrumbs{padding:.5rem 0}
+body.staticpage-legal .legal-index{padding:.8rem}
+}
+</style>';
+}
 if ($hidechrome) {
     $PAGE->add_body_class('staticpage-chromeless');
 }
@@ -236,18 +279,13 @@ if ($hidechrome) {
 $PAGE->set_title($pagetitle . ' | ' . $SITE->shortname);
 // Landing pages provide their own H1 in the content, so suppress the theme page
 // heading to avoid a duplicate/stray heading above the hero.
-$PAGE->set_heading($hidechrome ? '' : $pagetitle);
+$PAGE->set_heading(($hidechrome || $islegal) ? '' : $pagetitle);
 
 // ============================================================================
 // SEO & OG META TAGS
 // ============================================================================
 
-// Canonical URL — use clean URL for SEO landing pages.
-$cleanurls = [
-    'preparar-oposiciones-online' => '/preparar-oposiciones-online/',
-    'academia-oposiciones-online' => '/academia-oposiciones-online/',
-    'como-preparar-oposiciones' => '/como-preparar-oposiciones/',
-];
+// Canonical URL — use each public clean URL rather than this internal target.
 if (isset($cleanurls[$pageslug])) {
     $canonicalurl = $CFG->wwwroot . $cleanurls[$pageslug];
 } else {
@@ -340,13 +378,14 @@ echo '<div class="staticpage-content-wrapper">';
 echo '<article class="staticpage-article">';
 
 // Reading time and page meta (article chrome — skipped for landing pages).
-if (!$hidechrome) {
+if (!$hidechrome && !$islegal) {
     $readingtime = page_helper::calculate_reading_time($pagecontent);
     echo '<div class="staticpage-meta">';
     echo '<span class="reading-time"><i class="fa fa-clock-o"></i> ' . $readingtime['formatted'] . '</span>';
     echo '</div>';
 }
 
+$legalheadingids = [];
 // Process content and generate TOC. Landing pages skip both: their markup is
 // self-contained and must not be rewritten with anchor ids.
 if ($hidechrome) {
@@ -355,7 +394,24 @@ if ($hidechrome) {
     $tocresult = page_helper::generate_toc($pagecontent);
     $processedcontent = $tocresult['content'];
     if (!empty($tocresult['toc'])) {
-        echo $tocresult['toc'];
+        if ($islegal) {
+            preg_match_all('/href="#([^"]+)"/', $tocresult['toc'], $headingmatches);
+            $legalheadingids = $headingmatches[1];
+            // Place the index below the document's title/date, before clauses.
+            // callback keeps replacement text literal (no $ backreferences).
+            $inserted = 0;
+            $legalindex = '<div class="legal-index">' . $tocresult['toc'] . '</div>';
+            $processedcontent = preg_replace_callback(
+                '#(<p\b[^>]*class="legal-updated"[^>]*>.*?</p>)#s',
+                function($match) use ($legalindex) { return $match[0] . $legalindex; },
+                $processedcontent, 1, $inserted
+            );
+            if (!$inserted) {
+                echo $tocresult['toc'];
+            }
+        } else {
+            echo $tocresult['toc'];
+        }
     }
 }
 
@@ -375,6 +431,9 @@ if ($source === 'database') {
     // mtime tracking misses an edge case.
     $renderedcache = \cache::make('local_staticpage', 'rendered_html');
     $cachekey = $pageslug . ':' . $contentformat . ':' . $context->id . ':' . (int)($pagedata->timemodified ?? 0);
+    if ($islegal) {
+        $cachekey .= ':legal-layout-v2';
+    }
     $rendered = $renderedcache->get($cachekey);
     if ($rendered === false) {
         $rendered = format_text($processedcontent, $contentformat, [
@@ -384,6 +443,25 @@ if ($source === 'database') {
             'context' => $context,
         ]);
         $renderedcache->set($cachekey, $rendered);
+    }
+    if ($islegal) {
+        // Cleanup strips heading IDs. Restore only the IDs generated by our
+        // helper for this document, without changing clause text or links.
+        $headingindex = 0;
+        $rendered = preg_replace_callback('#<h[23]\b[^>]*>#i',
+            function($match) use ($legalheadingids, &$headingindex) {
+                $id = $legalheadingids[$headingindex++] ?? null;
+                if ($id === null) { return $match[0]; }
+                return substr($match[0], 0, -1) . ' id="' . s($id) . '">';
+            }, $rendered);
+        // Moodle's sanitizer strips details/summary. Wrap only the already
+        // sanitized generated index afterwards; document HTML stays sanitized.
+        $rendered = preg_replace_callback('#<div class="legal-index">(.*?)</div>#s',
+            function($match) {
+                return '<details class="legal-index"><summary>' .
+                    s(get_string('tableofcontents', 'local_staticpage')) . '</summary>' .
+                    $match[1] . '</details>';
+            }, $rendered);
     }
     echo $rendered;
 } else {
@@ -419,17 +497,17 @@ if ($source === 'database') {
 }
 
 // Last modified date (for database pages) — article chrome, skipped on landings.
-if ($pagedata && !empty($pagedata->timemodified) && !$hidechrome) {
+if ($pagedata && !empty($pagedata->timemodified) && !$hidechrome && !$islegal) {
     echo page_helper::format_last_modified($pagedata->timemodified);
 }
 
 // Social sharing buttons (article chrome — skipped for landing pages).
-if (!$hidechrome) {
+if (!$hidechrome && !$islegal) {
     echo page_helper::generate_share_buttons($canonicalurl, $pagetitle, $metadescription);
 }
 
 // Previous/Next navigation (for database pages) — skipped on landings.
-if ($source === 'database' && !$hidechrome) {
+if ($source === 'database' && !$hidechrome && !$islegal) {
     $pagenav = page_helper::get_page_navigation($pageslug);
     if ($pagenav['prev'] || $pagenav['next']) {
         echo '<nav class="staticpage-pagination">';
